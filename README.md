@@ -11,6 +11,12 @@ Zero-dependency **Node 22 ESM** CLI, library, and GitHub Action to diff Model Co
 - **Browser Tool:** https://yibai2175-ai.github.io/tools/mcp-schema-diff/
 - **Pack 06 v6.0:** https://yibai4.gumroad.com/l/wzhtph
 
+## Visual Preview & Case Study
+
+![Auditing Remote MCP Servers for Tool Poisoning, SSRF, and RFC 9728 Pitfalls](https://yibai2175-ai.github.io/assets/devto/fig_5333123.png)
+
+> **See how these checks ship in production:** [48h Stripe Custom GPT to OAuth 2.1 MCP Migration Case Study](https://yibai2175-ai.github.io/case-studies/stripe-gpt-to-mcp-48h/)
+
 ## Features
 
 - **Flexible Input Normalization:** Compares local JSON files (`--before`, `--after`) or live HTTP(S) URLs (`--before-url`, `--after-url`), supporting:
