@@ -24,6 +24,7 @@ Options:
   --before-url <url>       Baseline HTTP(S) URL (JSON or live MCP endpoint)
   --after-url <url>        Candidate HTTP(S) URL (JSON or live MCP endpoint)
   --format <mode>          Output format: table | json | markdown (default: table)
+  --markdown               Shorthand for --format markdown (GitHub PR-comment report)
   --fail-on <policy>       Exit 1 on: breaking | security | any | none (default: breaking)
   --method <mode>          HTTP mode for URLs: auto | get | post (default: auto)
   --header <k:v>           Extra HTTP header for URL requests (repeatable)
@@ -64,7 +65,8 @@ async function run() {
         after: { type: 'string' },
         'before-url': { type: 'string' },
         'after-url': { type: 'string' },
-        format: { type: 'string', default: 'table' },
+        format: { type: 'string' },
+        markdown: { type: 'boolean', default: false },
         'fail-on': { type: 'string', default: 'breaking' },
         method: { type: 'string', default: 'auto' },
         header: { type: 'string', multiple: true },
@@ -112,7 +114,14 @@ async function run() {
     return 2;
   }
 
-  const format = values.format.toLowerCase();
+  if (values.markdown && values.format && values.format.toLowerCase() !== 'markdown') {
+    process.stderr.write(
+      `Error: Conflicting options --markdown and --format "${values.format}". Remove one or pass --format markdown.\n`
+    );
+    return 2;
+  }
+
+  const format = values.markdown ? 'markdown' : (values.format || 'table').toLowerCase();
   if (!VALID_FORMATS.includes(format)) {
     process.stderr.write(
       `Error: Invalid --format "${values.format}". Expected one of: ${VALID_FORMATS.join(', ')}.\n`

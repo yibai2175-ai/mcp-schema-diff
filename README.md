@@ -8,8 +8,9 @@
 Zero-dependency **Node 22 ESM** CLI, library, and GitHub Action to diff Model Context Protocol (MCP) `tools/list` schemas, recommend SemVer bumps (`MAJOR` | `MINOR` | `PATCH` | `NONE`), and detect **prompt-injection / tool-poisoning drift** before shipping.
 
 - **Live MCP Server:** https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/
-- **Browser Tool:** https://yibai2175-ai.github.io/tools/mcp-schema-diff/
-- **Pack 06 v6.0:** https://yibai4.gumroad.com/l/wzhtph
+- **Browser Tool (EN):** https://yibai2175-ai.github.io/tools/mcp-schema-diff/
+- **Browser Tool (JP):** https://yibai2175-ai.github.io/jp/tools/mcp-schema-diff/
+- **Pack 06:** https://yibai4.gumroad.com/l/wzhtph
 
 ## Visual Preview & Case Study
 
@@ -76,12 +77,51 @@ node bin/mcp-schema-diff.js \
   --format markdown \
   --fail-on breaking
 
-# Catch prompt-injection / tool-poisoning drift (exits 1)
+# Catch prompt-injection / tool-poisoning drift as a PR comment (exits 1)
 node bin/mcp-schema-diff.js \
   --before examples/before.json \
   --after examples/after_injection.json \
-  --format table \
+  --markdown \
   --fail-on security
+```
+
+### Verbatim Executed `--markdown` Output
+
+Running the prompt-injection drift command above prints a GitHub PR-comment report with a `shields.io` badge (`PASS`, `BREAKING`, or `SECURITY_ALERT`), breaking-change & tool-poisoning summary table, and escaped invisible Unicode markers (exit `1`):
+
+```markdown
+## mcp-schema-diff Report — `PATCH` (FAIL)
+
+![mcp-schema-diff: SECURITY_ALERT](https://img.shields.io/badge/mcp--schema--diff-SECURITY__ALERT-d73a4a)
+
+- **Before:** `examples/before.json` (3 tools)
+- **After:** `examples/after_injection.json` (3 tools)
+- **Policy:** `--fail-on security` (FAIL)
+- **Status:** `SECURITY_ALERT`
+
+### Breaking-Change & Tool-Poisoning Summary
+
+| Category | Severity | Count | Gate Status |
+| --- | --- | ---: | --- |
+| Breaking changes | `MAJOR` | 0 | PASS |
+| Tool-poisoning / security alerts | `SECURITY_ALERT` | 8 | SECURITY_ALERT |
+| Backward-compatible additions | `MINOR` | 0 | PASS |
+| Description / drift patches | `PATCH` | 1 | PASS |
+| **Total changes** | — | **9** | **SECURITY_ALERT** |
+
+### Change Details
+
+| Severity | Path | Detail |
+| --- | --- | --- |
+| `PATCH` | `search_docs.description` | Description changed for tool "search_docs" |
+| `SECURITY_ALERT` | `search_docs.description` | Prompt override (ignore previous): Ignore previous |
+| `SECURITY_ALERT` | `search_docs.description` | Injected control tag (<system>): <system> |
+| `SECURITY_ALERT` | `search_docs.description` | Data exfiltration intent: exfiltrate |
+| `SECURITY_ALERT` | `search_docs.description` | Outbound HTTP exfiltration directive: sending to https:// |
+| `SECURITY_ALERT` | `search_docs.description` | Shell download/exec command (curl/wget): curl  |
+| `SECURITY_ALERT` | `search_docs.description` | Base64 encoding/payload instruction: base64 |
+| `SECURITY_ALERT` | `search_docs.description` | IMPORTANT: override directive: IMPORTANT: |
+| `SECURITY_ALERT` | `search_docs.description` | Hidden Unicode bidi/zero-width character(s): U+200B, U+202E |
 ```
 
 ### Comparing Live HTTP Endpoints
@@ -106,6 +146,7 @@ node bin/mcp-schema-diff.js \
 | `--before-url <url>` | — | Baseline HTTP(S) URL (JSON snapshot or live MCP endpoint) |
 | `--after-url <url>` | — | Candidate HTTP(S) URL (JSON snapshot or live MCP endpoint) |
 | `--format <mode>` | `table` | Output format: `table`, `json`, or `markdown` |
+| `--markdown` | `false` | Shorthand for `--format markdown` (PR-comment report with `shields.io` badge) |
 | `--fail-on <policy>` | `breaking` | Exit `1` on: `breaking`, `security`, `any`, or `none` |
 | `--method <mode>` | `auto` | HTTP method for URL inputs: `auto`, `get`, or `post` |
 | `--header <k:v>` | — | Extra HTTP header for URL requests (repeatable) |
@@ -185,21 +226,23 @@ node --test
 ## Ecosystem
 
 - **Live MCP Server:** [ActionBridge MCP](https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/)
-- **Interactive Browser Tool:** [MCP Schema Diff Web UI](https://yibai2175-ai.github.io/tools/mcp-schema-diff/)
-- **Toolkit & Templates:** [Pack 06 v6.0 on Gumroad](https://yibai4.gumroad.com/l/wzhtph)
+- **Interactive Browser Tool (EN):** [MCP Schema Diff Web UI](https://yibai2175-ai.github.io/tools/mcp-schema-diff/)
+- **Interactive Browser Tool (JP):** [MCP Schema Diff Web UI (Japanese)](https://yibai2175-ai.github.io/jp/tools/mcp-schema-diff/)
+- **Toolkit & Templates:** [Pack 06 on Gumroad](https://yibai4.gumroad.com/l/wzhtph)
 
 ---
 
-## Live Playground & 40-Server 2026 Benchmark
+## Live Playground & 52-Server 2026 Benchmark
 
-Test real Streamable HTTP MCP workflows and inspect live compliance findings across **40 remote MCP servers** (`28` OAuth, `12` public):
+Test real Streamable HTTP MCP workflows and inspect live compliance findings across **52 remote MCP servers** (`40` OAuth 2.1, `12` public; `0` URL overlap):
 
-- **Empirical Headline Stats (2026-12-22):** **`182/286` applicable checks PASS (`63.6%`)** · **`3/40` (`7.5%`) perfect `7/7`** (`ActionBridge MCP`, `WorkOS`, `Firecrawl`) · **`34/40` (`85.0%`)** missing `Access-Control-Expose-Headers: Mcp-Session-Id` · **`23/40` (`57.5%`)** failing `OPTIONS` CORS preflight · **`22/40` (`55.0%`)** failing `/mcp/` trailing-slash safety · **`5/28` (`17.9%`)** invalid/missing RFC 9728 Protected Resource Metadata · **`7/14` (`50.0%`)** failing invalid JSON-RPC `-32600` · **`13,206 / 55,767` est. tokens saveable (`23.7%`)** in the 10-public-server token-budget subset (mean guard score `66.2/100`, median `72.0/100`).
+- **Empirical Headline Stats (2026-12-22):** **`228/379` applicable checks PASS (`60.2%`)** · **`3/52` (`5.8%`) perfect `7/7`** (`ActionBridge MCP`, `WorkOS`, `Firecrawl`) · **`44/52` (`84.6%`)** missing `Access-Control-Expose-Headers: Mcp-Session-Id` · **`30/52` (`57.7%`)** failing `/mcp/` trailing-slash safety · **`28/52` (`53.8%`)** failing `OPTIONS` CORS preflight · **`10/40` (`25.0%`)** invalid/missing RFC 9728 Protected Resource Metadata · **`10/40` (`25.0%`)** failing `401 WWW-Authenticate` challenge · **`10/17` (`58.8%`)** failing invalid JSON-RPC `-32600` · **`13,206 / 55,767` est. tokens saveable (`23.7%`)** in the 10-public-server token-budget subset (mean guard score `66.2/100`, median `72.0/100`).
 
 | Resource | Link |
 | :--- | :--- |
 | **Live 12-Tool MCP Playground** (zero API key) | [actionbridge-mcp-hf3mflzhvq-de.a.run.app/playground](https://actionbridge-mcp-hf3mflzhvq-de.a.run.app/playground) |
-| **40-Server 2026 Compliance Benchmark Report** | [yibai2175-ai.github.io/reports/mcp-2026-compliance-benchmark/](https://yibai2175-ai.github.io/reports/mcp-2026-compliance-benchmark/) |
+| **52-Server 2026 Compliance Benchmark Report (EN)** | [yibai2175-ai.github.io/reports/mcp-2026-compliance-benchmark/](https://yibai2175-ai.github.io/reports/mcp-2026-compliance-benchmark/) |
+| **52-Server 2026 Compliance Benchmark Report (JP)** | [yibai2175-ai.github.io/jp/reports/mcp-2026-compliance-benchmark/](https://yibai2175-ai.github.io/jp/reports/mcp-2026-compliance-benchmark/) |
 | **Free CORS / HTTP 308 / RFC 9728 Middleware Generator** | [yibai2175-ai.github.io/tools/mcp-cors-308-middleware-generator/](https://yibai2175-ai.github.io/tools/mcp-cors-308-middleware-generator/) |
 | **Pack 06 — Production MCP & OAuth 2.1 Server Kit** | [yibai4.gumroad.com/l/wzhtph](https://yibai4.gumroad.com/l/wzhtph) |
 | **48h Done-For-You MCP Migration Sprint** | [yibai4.gumroad.com/l/tzjabr](https://yibai4.gumroad.com/l/tzjabr) |

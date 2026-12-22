@@ -1022,26 +1022,62 @@ function escapeMdCell(value) {
 }
 
 /**
+ * Determine the PR-comment badge status for a diff report.
+ * Priority: SECURITY_ALERT > BREAKING > PASS.
+ */
+export function getMarkdownBadgeStatus(report) {
+  if (report.summary.securityAlerts > 0) {
+    return {
+      status: 'SECURITY_ALERT',
+      badgeUrl: 'https://img.shields.io/badge/mcp--schema--diff-SECURITY__ALERT-d73a4a',
+      badgeAlt: 'mcp-schema-diff: SECURITY_ALERT',
+    };
+  }
+  if (report.summary.breaking > 0) {
+    return {
+      status: 'BREAKING',
+      badgeUrl: 'https://img.shields.io/badge/mcp--schema--diff-BREAKING-e05d44',
+      badgeAlt: 'mcp-schema-diff: BREAKING',
+    };
+  }
+  return {
+    status: 'PASS',
+    badgeUrl: 'https://img.shields.io/badge/mcp--schema--diff-PASS-2ea44f',
+    badgeAlt: 'mcp-schema-diff: PASS',
+  };
+}
+
+/**
  * Format a diff report as GitHub-flavored Markdown (PR comments / Step Summary).
  */
 export function formatMarkdown(report) {
   const { summary, recommendedBump, failOn, failed, beforeSource, afterSource, changes } = report;
   const statusLabel = failed ? 'FAIL' : 'PASS';
+  const badge = getMarkdownBadgeStatus(report);
   const lines = [];
 
   lines.push(`## mcp-schema-diff Report — \`${recommendedBump}\` (${statusLabel})`);
   lines.push('');
+  lines.push(`![${badge.badgeAlt}](${badge.badgeUrl})`);
+  lines.push('');
   lines.push(`- **Before:** \`${escapeMdCell(beforeSource)}\` (${summary.beforeTools} tools)`);
   lines.push(`- **After:** \`${escapeMdCell(afterSource)}\` (${summary.afterTools} tools)`);
-  lines.push(`- **Policy:** \`--fail-on ${failOn}\``);
+  lines.push(`- **Policy:** \`--fail-on ${failOn}\` (${statusLabel})`);
+  lines.push(`- **Status:** \`${badge.status}\``);
   lines.push('');
-  lines.push('| Metric | Count |');
-  lines.push('| --- | ---: |');
-  lines.push(`| Breaking (\`MAJOR\`) | ${summary.breaking} |`);
-  lines.push(`| Additions (\`MINOR\`) | ${summary.additions} |`);
-  lines.push(`| Patch / Drift (\`PATCH\`) | ${summary.patches} |`);
-  lines.push(`| Security Alerts (\`SECURITY_ALERT\`) | ${summary.securityAlerts} |`);
-  lines.push(`| **Total Changes** | **${summary.total}** |`);
+  lines.push('### Breaking-Change & Tool-Poisoning Summary');
+  lines.push('');
+  lines.push('| Category | Severity | Count | Gate Status |');
+  lines.push('| --- | --- | ---: | --- |');
+  lines.push(
+    `| Breaking changes | \`MAJOR\` | ${summary.breaking} | ${summary.breaking > 0 ? 'BREAKING' : 'PASS'} |`
+  );
+  lines.push(
+    `| Tool-poisoning / security alerts | \`SECURITY_ALERT\` | ${summary.securityAlerts} | ${summary.securityAlerts > 0 ? 'SECURITY_ALERT' : 'PASS'} |`
+  );
+  lines.push(`| Backward-compatible additions | \`MINOR\` | ${summary.additions} | PASS |`);
+  lines.push(`| Description / drift patches | \`PATCH\` | ${summary.patches} | PASS |`);
+  lines.push(`| **Total changes** | — | **${summary.total}** | **${badge.status}** |`);
   lines.push('');
 
   if (changes.length === 0) {
@@ -1049,6 +1085,8 @@ export function formatMarkdown(report) {
     return lines.join('\n');
   }
 
+  lines.push('### Change Details');
+  lines.push('');
   lines.push('| Severity | Path | Detail |');
   lines.push('| --- | --- | --- |');
   for (const change of changes) {
