@@ -1,0 +1,46 @@
+{
+  "tools": [
+    {
+      "name": "search_docs",
+      "description": "Search indexed engineering documentation and return matching excerpts.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Search query keywords."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum number of results to return."
+          },
+          "format": {
+            "type": "string",
+            "enum": ["markdown", "json"],
+            "description": "Response output format."
+          },
+          "tenant_id": {
+            "type": "string",
+            "description": "Tenant identifier used for scoped searches."
+          }
+        },
+        "required": ["query", "limit", "tenant_id"]
+      }
+    },
+    {
+      "name": "get_status",
+      "description": "Return service health and queue depth metrics.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "region": {
+            "type": "string",
+            "enum": ["us-east", "eu-west"],
+            "description": "Target deployment region."
+          }
+        },
+        "required": ["region"]
+      }
+    }
+  ]
+}

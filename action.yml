@@ -1,0 +1,138 @@
+name: 'MCP Schema Diff'
+description: 'Zero-dependency Node 22 diff of MCP tools/list schemas with SemVer recommendations and prompt-injection / tool-poisoning drift detection.'
+author: 'Yibai Studio / ActionBridge Labs'
+branding:
+  icon: 'git-compare'
+  color: 'blue'
+
+inputs:
+  before:
+    description: 'Path to baseline MCP tools/list JSON file'
+    required: false
+    default: ''
+  after:
+    description: 'Path to candidate MCP tools/list JSON file'
+    required: false
+    default: ''
+  before-url:
+    description: 'Baseline HTTP(S) URL (JSON snapshot or live MCP endpoint)'
+    required: false
+    default: ''
+  after-url:
+    description: 'Candidate HTTP(S) URL (JSON snapshot or live MCP endpoint)'
+    required: false
+    default: ''
+  format:
+    description: 'Output format for stdout log: table, json, or markdown'
+    required: false
+    default: 'markdown'
+  fail-on:
+    description: 'Exit 1 policy gate: breaking, security, any, or none'
+    required: false
+    default: 'breaking'
+  method:
+    description: 'HTTP method for URL inputs: auto, get, or post'
+    required: false
+    default: 'auto'
+  node-version:
+    description: 'Node.js version to run the zero-dependency CLI'
+    required: false
+    default: '22'
+
+outputs:
+  semver-bump:
+    description: 'Recommended SemVer bump (MAJOR, MINOR, PATCH, or NONE)'
+    value: ${{ steps.diff.outputs.semver-bump }}
+  breaking-count:
+    description: 'Number of breaking (MAJOR) changes detected'
+    value: ${{ steps.diff.outputs.breaking-count }}
+  addition-count:
+    description: 'Number of backward-compatible (MINOR) additions detected'
+    value: ${{ steps.diff.outputs.addition-count }}
+  patch-count:
+    description: 'Number of description drift (PATCH) changes detected'
+    value: ${{ steps.diff.outputs.patch-count }}
+  security-alert-count:
+    description: 'Number of prompt-injection / tool-poisoning (SECURITY_ALERT) findings'
+    value: ${{ steps.diff.outputs.security-alert-count }}
+  failed:
+    description: 'Whether the --fail-on policy gate triggered (true or false)'
+    value: ${{ steps.diff.outputs.failed }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node-version }}
+
+    - name: Run mcp-schema-diff
+      id: diff
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_BEFORE: ${{ inputs.before }}
+        INPUT_AFTER: ${{ inputs.after }}
+        INPUT_BEFORE_URL: ${{ inputs.before-url }}
+        INPUT_AFTER_URL: ${{ inputs.after-url }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_METHOD: ${{ inputs.method }}
+      run: |
+        set -euo pipefail
+
+        ARGS=()
+        if [ -n "${INPUT_BEFORE}" ]; then ARGS+=("--before" "${INPUT_BEFORE}"); fi
+        if [ -n "${INPUT_AFTER}" ]; then ARGS+=("--after" "${INPUT_AFTER}"); fi
+        if [ -n "${INPUT_BEFORE_URL}" ]; then ARGS+=("--before-url" "${INPUT_BEFORE_URL}"); fi
+        if [ -n "${INPUT_AFTER_URL}" ]; then ARGS+=("--after-url" "${INPUT_AFTER_URL}"); fi
+
+        REPORT_FILE="$(mktemp)"
+        trap 'rm -f "$REPORT_FILE"' EXIT
+
+        set +e
+        node "${ACTION_PATH}/bin/mcp-schema-diff.js" \
+          "${ARGS[@]}" \
+          --method "${INPUT_METHOD}" \
+          --fail-on "${INPUT_FAIL_ON}" \
+          --format json > "$REPORT_FILE"
+        DIFF_EXIT=$?
+        set -e
+
+        if [ "$DIFF_EXIT" -eq 2 ]; then
+          echo "mcp-schema-diff encountered a runtime or input error (exit 2)." >&2
+          exit 2
+        fi
+
+        node --input-type=module -e '
+          import fs from "node:fs";
+          import { pathToFileURL } from "node:url";
+          const { formatReport } = await import(pathToFileURL(process.argv[2]).href);
+
+          const report = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+          const outputPath = process.env.GITHUB_OUTPUT;
+          const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+          const chosenFormat = process.argv[3] || "markdown";
+
+          if (outputPath) {
+            const lines = [
+              `semver-bump=${report.recommendedBump}`,
+              `breaking-count=${report.summary.breaking}`,
+              `addition-count=${report.summary.additions}`,
+              `patch-count=${report.summary.patches}`,
+              `security-alert-count=${report.summary.securityAlerts}`,
+              `failed=${report.failed}`,
+            ];
+            fs.appendFileSync(outputPath, lines.join("\n") + "\n");
+          }
+
+          const md = formatReport(report, "markdown");
+          if (summaryPath) {
+            fs.appendFileSync(summaryPath, md + "\n");
+          }
+
+          process.stdout.write(formatReport(report, chosenFormat) + "\n");
+        ' "$REPORT_FILE" "${ACTION_PATH}/src/diff.js" "${INPUT_FORMAT}"
+
+        exit "$DIFF_EXIT"

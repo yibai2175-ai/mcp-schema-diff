@@ -1,0 +1,78 @@
+[
+  {
+    "name": "search_docs",
+    "description": "Search indexed engineering documentation with relevance ranking and return matching excerpts.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "Search query keywords or phrase."
+        },
+        "limit": {
+          "type": ["number", "null"],
+          "default": 10,
+          "description": "Maximum number of results to return."
+        },
+        "format": {
+          "type": "string",
+          "enum": ["markdown", "json", "text", "html"],
+          "description": "Response output format."
+        },
+        "include_archived": {
+          "type": "boolean",
+          "default": false,
+          "description": "Include archived documents in results."
+        },
+        "cursor": {
+          "type": "string",
+          "description": "Optional pagination cursor from the previous response."
+        }
+      },
+      "required": ["query", "limit"]
+    }
+  },
+  {
+    "name": "get_status",
+    "description": "Return service health and queue depth metrics.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "region": {
+          "type": "string",
+          "enum": ["us-east", "eu-west", "ap-northeast"],
+          "description": "Target deployment region."
+        }
+      },
+      "required": []
+    }
+  },
+  {
+    "name": "legacy_export",
+    "description": "Export historical report snapshots in CSV format.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "report_id": {
+          "type": "string",
+          "description": "Report identifier."
+        }
+      },
+      "required": ["report_id"]
+    }
+  },
+  {
+    "name": "list_collections",
+    "description": "List available documentation collections for the current workspace.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "prefix": {
+          "type": "string",
+          "description": "Optional collection name prefix filter."
+        }
+      },
+      "required": []
+    }
+  }
+]

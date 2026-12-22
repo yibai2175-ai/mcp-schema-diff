@@ -1,0 +1,66 @@
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "result": {
+    "tools": [
+      {
+        "name": "search_docs",
+        "description": "Search indexed engineering documentation and return matching excerpts.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "query": {
+              "type": "string",
+              "description": "Search query keywords."
+            },
+            "limit": {
+              "type": "number",
+              "default": 10,
+              "description": "Maximum number of results to return."
+            },
+            "format": {
+              "type": "string",
+              "enum": ["markdown", "json", "text"],
+              "description": "Response output format."
+            },
+            "include_archived": {
+              "type": "boolean",
+              "default": false,
+              "description": "Include archived documents in results."
+            }
+          },
+          "required": ["query", "limit"]
+        }
+      },
+      {
+        "name": "get_status",
+        "description": "Return service health and queue depth metrics.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "region": {
+              "type": "string",
+              "enum": ["us-east", "eu-west"],
+              "description": "Target deployment region."
+            }
+          },
+          "required": []
+        }
+      },
+      {
+        "name": "legacy_export",
+        "description": "Export historical report snapshots in CSV format.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "report_id": {
+              "type": "string",
+              "description": "Report identifier."
+            }
+          },
+          "required": ["report_id"]
+        }
+      }
+    ]
+  }
+}

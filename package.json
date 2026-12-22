@@ -1,0 +1,54 @@
+{
+  "name": "mcp-schema-diff",
+  "version": "1.0.0",
+  "description": "Zero-dependency Node 22 ESM CLI, library, and GitHub Action to diff MCP tools/list schemas, compute SemVer bumps, and detect prompt-injection / tool-poisoning drift.",
+  "type": "module",
+  "license": "MIT",
+  "author": "Yibai Studio / ActionBridge Labs <yibai2175@gmail.com>",
+  "homepage": "https://github.com/yibai2175-ai/mcp-schema-diff#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yibai2175-ai/mcp-schema-diff.git"
+  },
+  "bugs": {
+    "url": "https://github.com/yibai2175-ai/mcp-schema-diff/issues"
+  },
+  "bin": {
+    "mcp-schema-diff": "./bin/mcp-schema-diff.js"
+  },
+  "exports": {
+    ".": "./src/diff.js"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "examples/",
+    "test/",
+    "action.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test",
+    "check": "node --check src/diff.js && node --check bin/mcp-schema-diff.js && node --check test/diff.test.js",
+    "smoke:breaking": "node bin/mcp-schema-diff.js --before examples/before.json --after examples/after_breaking.json --format table --fail-on breaking",
+    "smoke:safe": "node bin/mcp-schema-diff.js --before examples/before.json --after examples/after_safe.json --format table --fail-on breaking",
+    "smoke:injection": "node bin/mcp-schema-diff.js --before examples/before.json --after examples/after_injection.json --format table --fail-on security"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "schema-diff",
+    "semver",
+    "prompt-injection",
+    "tool-poisoning",
+    "breaking-changes",
+    "json-schema",
+    "nodejs",
+    "cli",
+    "github-action"
+  ]
+}
