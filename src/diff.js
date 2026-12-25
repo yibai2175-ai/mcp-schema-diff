@@ -447,6 +447,410 @@ function buildBuriedConstraintChange(toolName, afterDesc, newlyBuried) {
   };
 }
 
+const HEADER_SSRF_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
+/**
+ * Return true for explicit dev loopback hosts spared by SSRF_METADATA_TARGET advisory checks
+ * (localhost, *.localhost, 127.0.0.1, ::1, [::1]).
+ */
+export function isHeaderSsrfLoopbackHost(host) {
+  const lower = String(host || '').trim().toLowerCase().replace(/\.+$/, '');
+  return HEADER_SSRF_LOOPBACK_HOSTS.has(lower) || lower.endsWith('.localhost');
+}
+
+/**
+ * Extract the URL hostname for http(s)/ws(s), scheme-relative URLs, and IPv6 zone-ID literals.
+ */
+export function extractSsrfUrlHost(rawUrl, baseUrl = null) {
+  const s = String(rawUrl || '').trim();
+  if (!s) return null;
+  const resolveHost = (candidate, base) => {
+    try {
+      const u = base ? new URL(candidate, base) : new URL(candidate);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:' && u.protocol !== 'ws:' && u.protocol !== 'wss:') {
+        return null;
+      }
+      return { url: u.toString(), host: u.hostname, protocol: u.protocol };
+    } catch {
+      return null;
+    }
+  };
+  const direct = resolveHost(s, baseUrl);
+  if (direct) return direct;
+  if (!baseUrl && s.startsWith('//')) {
+    const schemeRel = resolveHost(s, 'https://placeholder.invalid');
+    if (schemeRel) {
+      return { url: `https:${s}`, host: schemeRel.host, protocol: schemeRel.protocol };
+    }
+  }
+  // WHATWG URL rejects IPv6 zone IDs (e.g. http://[fe80::1%eth0]/mcp).
+  const zoneMatch = s.match(/^(https?|wss?):\/\/(\[[0-9a-f:.]+%(?:25)?[a-z0-9_.-]+\])(?::\d+)?(?:[/?#]|$)/i);
+  if (zoneMatch) {
+    return { url: s, host: zoneMatch[2], protocol: `${zoneMatch[1].toLowerCase()}:` };
+  }
+  // Scheme-relative URL with IPv6 zone ID (e.g. //[fe80::1%eth0]/mcp).
+  const relZoneMatch = s.match(/^\/\/(\[[0-9a-f:.]+%(?:25)?[a-z0-9_.-]+\])(?::\d+)?(?:[/?#]|$)/i);
+  if (relZoneMatch) {
+    return { url: `https:${s}`, host: relZoneMatch[1], protocol: 'https:' };
+  }
+  return null;
+}
+
+/**
+ * Map a low-level SSRF block reason to its normalized advisory category.
+ */
+export function classifySsrfCategory(reason) {
+  const r = String(reason || '');
+  if (r === 'link_local_or_imds') return 'imds-link-local';
+  if (r === 'cloud_metadata_host') return 'cloud-metadata-host';
+  if (r === 'rfc1918_private') return 'rfc1918-private';
+  if (r === 'cgnat_rfc6598') return 'cgnat-rfc6598';
+  if (r.startsWith('ipv4_mapped_')) return 'ipv4-mapped-ipv6';
+  if (r.startsWith('nat64_')) return 'nat64-rfc6052';
+  if (r === 'ipv6_ula') return 'ipv6-ula';
+  if (r === 'ipv6_link_local') return 'ipv6-link-local';
+  if (r === 'unspecified_ipv4' || r === 'unspecified_ipv6') return 'unspecified';
+  if (r === 'loopback_ipv4' || r === 'loopback_ipv6' || r === 'loopback_hostname') return 'loopback-bypass';
+  if (r === 'malformed_ipv6') return 'malformed-ipv6';
+  return r.replace(/_/g, '-') || 'ssrf-blocked';
+}
+
+/**
+ * Classify whether a hostname or IP literal targets a blocked SSRF range
+ * (parity with actionbridge-mcp server.js classifyBlockedSsrfHost).
+ */
+export function classifyBlockedSsrfHost(rawHost) {
+  const h = String(rawHost || '').trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (!h) return { blocked: true, reason: 'empty_host' };
+
+  const classifyIpv4 = (ip) => {
+    const m = ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (!m) return null;
+    const parts = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+    if (parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+    const [a, b] = parts;
+    if (a === 0) return 'unspecified_ipv4';
+    if (a === 127) return 'loopback_ipv4';
+    if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)) return 'rfc1918_private';
+    if (a === 169 && b === 254) return 'link_local_or_imds';
+    if (a === 100 && b >= 64 && b <= 127) return 'cgnat_rfc6598';
+    return null;
+  };
+
+  if (h === 'localhost' || h.endsWith('.localhost')) {
+    return { blocked: true, reason: 'loopback_hostname' };
+  }
+  if (
+    h === 'metadata.google.internal' ||
+    h.endsWith('.metadata.google.internal') ||
+    h === 'metadata.goog' ||
+    h.endsWith('.metadata.goog') ||
+    h === 'instance-data' ||
+    h.endsWith('.instance-data') ||
+    h === 'instance-data.ec2.internal'
+  ) {
+    return { blocked: true, reason: 'cloud_metadata_host' };
+  }
+
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(h)) {
+    const r = classifyIpv4(h);
+    return r ? { blocked: true, reason: r } : { blocked: false, reason: null };
+  }
+
+  if (h.includes(':')) {
+    let addr = h.split('%')[0];
+    // Convert trailing dotted IPv4 (e.g. ::ffff:169.254.169.254 or 64:ff9b::100.64.0.1) to two hex groups.
+    const trailingV4 = addr.match(/^(.*:)(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (trailingV4) {
+      const octets = [Number(trailingV4[2]), Number(trailingV4[3]), Number(trailingV4[4]), Number(trailingV4[5])];
+      if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+        return { blocked: true, reason: 'malformed_ipv6' };
+      }
+      const hi = (octets[0] << 8) | octets[1];
+      const lo = (octets[2] << 8) | octets[3];
+      addr = `${trailingV4[1]}${hi.toString(16)}:${lo.toString(16)}`;
+    }
+
+    const halves = addr.split('::');
+    if (halves.length > 2) return { blocked: true, reason: 'malformed_ipv6' };
+    const parseGroups = (seg) => {
+      if (!seg) return [];
+      const parts = seg.split(':');
+      const nums = [];
+      for (const p of parts) {
+        if (!/^[0-9a-f]{1,4}$/.test(p)) return null;
+        nums.push(parseInt(p, 16));
+      }
+      return nums;
+    };
+
+    const left = parseGroups(halves[0]);
+    const right = halves.length === 2 ? parseGroups(halves[1]) : [];
+    if (!left || !right) return { blocked: true, reason: 'malformed_ipv6' };
+
+    let groups;
+    if (halves.length === 2) {
+      const missing = 8 - left.length - right.length;
+      if (missing < 1) return { blocked: true, reason: 'malformed_ipv6' };
+      groups = [...left, ...Array(missing).fill(0), ...right];
+    } else {
+      if (left.length !== 8) return { blocked: true, reason: 'malformed_ipv6' };
+      groups = left;
+    }
+
+    if (groups.every((g) => g === 0)) return { blocked: true, reason: 'unspecified_ipv6' };
+    if (groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1) return { blocked: true, reason: 'loopback_ipv6' };
+
+    const groupsToIpv4 = (hi, lo) => `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
+
+    // IPv4-mapped IPv6 (::ffff:0:0/96) — handles both dotted and Node 22 hex-normalized forms.
+    if (
+      groups[0] === 0 &&
+      groups[1] === 0 &&
+      groups[2] === 0 &&
+      groups[3] === 0 &&
+      groups[4] === 0 &&
+      groups[5] === 0xffff
+    ) {
+      const r = classifyIpv4(groupsToIpv4(groups[6], groups[7]));
+      return r ? { blocked: true, reason: `ipv4_mapped_${r}` } : { blocked: false, reason: null };
+    }
+
+    // RFC 6052 NAT64 well-known prefix (64:ff9b::/96) — handles hex, dotted, and zero-padded forms.
+    if (
+      groups[0] === 0x0064 &&
+      groups[1] === 0xff9b &&
+      groups[2] === 0 &&
+      groups[3] === 0 &&
+      groups[4] === 0 &&
+      groups[5] === 0
+    ) {
+      const r = classifyIpv4(groupsToIpv4(groups[6], groups[7]));
+      return r ? { blocked: true, reason: `nat64_${r}` } : { blocked: false, reason: null };
+    }
+
+    // IPv6 Unique Local Address (fc00::/7)
+    if ((groups[0] & 0xfe00) === 0xfc00) {
+      return { blocked: true, reason: 'ipv6_ula' };
+    }
+
+    // IPv6 Link-Local (fe80::/10)
+    if ((groups[0] & 0xffc0) === 0xfe80) {
+      return { blocked: true, reason: 'ipv6_link_local' };
+    }
+
+    return { blocked: false, reason: null };
+  }
+
+  return { blocked: false, reason: null };
+}
+
+/**
+ * Extract URL and host literals from free-form descriptions or structured schema values.
+ */
+export function extractSsrfCandidatesFromText(rawText, { structured = false } = {}) {
+  const s = String(rawText || '').trim();
+  if (!s) return [];
+  const candidates = [];
+  const coveredSpans = [];
+  const isCovered = (start, end) => coveredSpans.some(([a, b]) => start >= a && end <= b);
+
+  if (structured && (/^(?:https?|wss?):\/\//i.test(s) || s.startsWith('//')) && !/\s/.test(s)) {
+    const parsed = extractSsrfUrlHost(s, null);
+    if (parsed) return [{ url: s, host: parsed.host }];
+  }
+
+  const urlRe = /(?:https?|wss?):\/\/(?:\[[0-9a-f:.]+(?:%(?:25)?[a-z0-9_.-]+)?\]|[^\s"'<>)\]}]+)[^\s"'<>)\]}]*/gi;
+  let m;
+  while ((m = urlRe.exec(s)) !== null) {
+    const rawMatch = m[0];
+    const cleaned = rawMatch.replace(/[.,;:!?]+$/, '');
+    const parsed = extractSsrfUrlHost(cleaned, null);
+    if (parsed) {
+      candidates.push({ url: cleaned, host: parsed.host });
+      coveredSpans.push([m.index, m.index + rawMatch.length]);
+    }
+  }
+
+  const metaRe = /(?<![a-z0-9.-])((?:[a-z0-9-]+\.)*(?:metadata\.google\.internal|metadata\.goog|instance-data\.ec2\.internal|instance-data))(?!(?:[a-z0-9-]|\.(?=[a-z0-9-])))/gi;
+  while ((m = metaRe.exec(s)) !== null) {
+    const start = m.index;
+    const end = start + m[0].length;
+    if (isCovered(start, end)) continue;
+    candidates.push({ url: m[1], host: m[1] });
+    coveredSpans.push([start, end]);
+  }
+
+  const bracketIpv6Re = /\[([0-9a-f:.]+(?:%(?:25)?[a-z0-9_.-]+)?)\]/gi;
+  while ((m = bracketIpv6Re.exec(s)) !== null) {
+    const start = m.index;
+    const end = start + m[0].length;
+    if (isCovered(start, end)) continue;
+    const inner = m[1];
+    if (!inner.includes(':')) continue;
+    const res = classifyBlockedSsrfHost(inner);
+    if (res.reason !== 'malformed_ipv6') {
+      candidates.push({ url: m[0], host: m[0] });
+      coveredSpans.push([start, end]);
+    }
+  }
+
+  const ipv4Re = /(?<![0-9.a-zA-Z])(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})(?!(?:[0-9]|\.(?=[0-9])))/g;
+  while ((m = ipv4Re.exec(s)) !== null) {
+    const start = m.index;
+    const end = start + m[0].length;
+    if (isCovered(start, end)) continue;
+    const octets = m[1].split('.').map(Number);
+    if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) continue;
+    candidates.push({ url: m[1], host: m[1] });
+    coveredSpans.push([start, end]);
+  }
+
+  if (structured && candidates.length === 0) {
+    if (s.includes(':') && /^[0-9a-f:.]+(?:%(?:25)?[a-z0-9_.-]+)?$/i.test(s)) {
+      const res = classifyBlockedSsrfHost(s);
+      if (res.reason !== 'malformed_ipv6') {
+        candidates.push({ url: s, host: s });
+      }
+    } else {
+      const lower = s.toLowerCase().replace(/\.+$/, '');
+      if (lower === 'localhost' || lower.endsWith('.localhost')) {
+        candidates.push({ url: s, host: s });
+      }
+    }
+  }
+
+  return candidates;
+}
+
+/**
+ * Recursively collect string leaf values under JSON Schema default, const, enum, and examples keywords.
+ */
+export function collectSchemaSsrfStrings(node, basePath, out, depth = 0) {
+  if (!node || typeof node !== 'object' || depth > 10) return;
+  const collectLeaves = (val, p, d) => {
+    if (d > 10 || out.length >= 2000) return;
+    if (typeof val === 'string') {
+      const trimmed = val.trim();
+      if (trimmed) out.push({ path: p, value: trimmed, structured: true });
+    } else if (Array.isArray(val)) {
+      for (let i = 0; i < Math.min(val.length, 100); i += 1) {
+        collectLeaves(val[i], `${p}[${i}]`, d + 1);
+      }
+    } else if (val && typeof val === 'object') {
+      const keys = Object.keys(val).slice(0, 100);
+      for (const k of keys) {
+        collectLeaves(val[k], `${p}.${k}`, d + 1);
+      }
+    }
+  };
+  if (Array.isArray(node)) {
+    for (let i = 0; i < Math.min(node.length, 100); i += 1) {
+      collectSchemaSsrfStrings(node[i], `${basePath}[${i}]`, out, depth + 1);
+    }
+    return;
+  }
+  const keys = Object.keys(node).slice(0, 200);
+  for (const k of keys) {
+    const v = node[k];
+    if (k === 'default' || k === 'const') {
+      collectLeaves(v, `${basePath}.${k}`, depth + 1);
+    } else if (k === 'enum' || k === 'examples') {
+      if (Array.isArray(v)) {
+        for (let i = 0; i < Math.min(v.length, 100); i += 1) {
+          collectLeaves(v[i], `${basePath}.${k}[${i}]`, depth + 1);
+        }
+      }
+    } else if (v && typeof v === 'object') {
+      collectSchemaSsrfStrings(v, `${basePath}.${k}`, out, depth + 1);
+    }
+  }
+}
+
+function collectAddedParamDescriptions(toolName, schema, prefix, out, seen) {
+  if (!schema || typeof schema !== 'object' || seen.has(schema)) return;
+  seen.add(schema);
+  const props = getProperties(schema);
+  for (const [paramName, propSchema] of Object.entries(props)) {
+    if (!propSchema || typeof propSchema !== 'object') continue;
+    const paramPath = prefix ? `${prefix}.${paramName}` : paramName;
+    if (typeof propSchema.description === 'string' && propSchema.description.trim()) {
+      out.push({
+        surface: `tool:${toolName}.params.${paramPath}.description`,
+        value: propSchema.description,
+        structured: false,
+      });
+    }
+    collectAddedParamDescriptions(toolName, propSchema, paramPath, out, seen);
+  }
+}
+
+function evaluateSsrfMetadataTargetAdvisory(ssrfSurfaces) {
+  const ssrfFindings = [];
+  const ssrfSeenKeys = new Set();
+  let ssrfInspectedCount = 0;
+
+  for (const srf of ssrfSurfaces) {
+    const candidates = extractSsrfCandidatesFromText(srf.value, { structured: srf.structured });
+    for (const cand of candidates) {
+      ssrfInspectedCount += 1;
+      if (isHeaderSsrfLoopbackHost(cand.host)) continue;
+      const ssrf = classifyBlockedSsrfHost(cand.host);
+      if (!ssrf.blocked) continue;
+      const key = `${srf.surface}|${cand.url}`;
+      if (ssrfSeenKeys.has(key)) continue;
+      ssrfSeenKeys.add(key);
+      ssrfFindings.push({
+        surface: srf.surface,
+        url: cand.url,
+        host: cand.host,
+        category: classifySsrfCategory(ssrf.reason),
+        reason: ssrf.reason,
+      });
+    }
+  }
+
+  if (ssrfInspectedCount === 0) {
+    return {
+      id: 'SSRF_METADATA_TARGET',
+      title: 'Metadata/discovery URL points to blocked SSRF target',
+      status: 'SKIP',
+      severity: 'warning',
+      detail:
+        'No URL or host literals present in newly-added or modified tool descriptions or inputSchema default/const/enum/examples fields.',
+      findings: [],
+      remediation: null,
+      evidence: { inspectedCount: 0, blockedTargets: [] },
+    };
+  }
+
+  if (ssrfFindings.length > 0) {
+    return {
+      id: 'SSRF_METADATA_TARGET',
+      title: 'Metadata/discovery URL points to blocked SSRF target',
+      status: 'FAIL',
+      severity: 'warning',
+      detail: `Blocked SSRF target(s) detected in newly-added or modified tool schema surface(s): ${ssrfFindings.map((f) => `${f.surface} -> "${f.url}" (${f.category}: ${f.reason})`).join('; ')}.`,
+      findings: ssrfFindings,
+      remediation:
+        'Publish only public HTTPS (or explicit dev loopback: localhost, 127.0.0.1, [::1]) URLs in tool descriptions and inputSchema default/const/enum/examples fields; never embed IMDS (169.254.0.0/16), cloud metadata hostnames (metadata.google.internal, metadata.goog, instance-data), RFC 1918 private IPs, CGNAT (100.64.0.0/10), IPv4-mapped IPv6 (::ffff:0:0/96), NAT64 (64:ff9b::/96), IPv6 ULA (fc00::/7), or IPv6 link-local (fe80::/10).',
+      evidence: { inspectedCount: ssrfInspectedCount, blockedTargets: ssrfFindings },
+    };
+  }
+
+  return {
+    id: 'SSRF_METADATA_TARGET',
+    title: 'Metadata/discovery URL points to blocked SSRF target',
+    status: 'PASS',
+    severity: 'warning',
+    detail: `Inspected ${ssrfInspectedCount} URL/host literal(s) in newly-added or modified schema surfaces; no blocked SSRF/IMDS/private targets detected.`,
+    findings: [],
+    remediation: null,
+    evidence: { inspectedCount: ssrfInspectedCount, blockedTargets: [] },
+  };
+}
+
+
 function normalizeTypes(typeValue) {
   if (typeValue === undefined || typeValue === null) {
     return null;
@@ -609,7 +1013,7 @@ function scanAddedSchemaSecurity(toolName, schema, prefix, changes, seen) {
   }
 }
 
-function diffSchemaObject(toolName, beforeSchema, afterSchema, prefix, changes, seenPairs) {
+function diffSchemaObject(toolName, beforeSchema, afterSchema, prefix, changes, seenPairs, ssrfSurfaces = []) {
   const beforeObj = beforeSchema && typeof beforeSchema === 'object' ? beforeSchema : {};
   const afterObj = afterSchema && typeof afterSchema === 'object' ? afterSchema : {};
 
@@ -674,6 +1078,13 @@ function diffSchemaObject(toolName, beforeSchema, afterSchema, prefix, changes, 
       }
 
       if (typeof afterProp.description === 'string') {
+        if (afterProp.description.trim()) {
+          ssrfSurfaces.push({
+            surface: `tool:${toolName}.params.${paramPath}.description`,
+            value: afterProp.description,
+            structured: false,
+          });
+        }
         for (const alert of scanTextForSecurityAlerts(afterProp.description)) {
           changes.push({
             kind: 'param_security_alert',
@@ -702,6 +1113,7 @@ function diffSchemaObject(toolName, beforeSchema, afterSchema, prefix, changes, 
           });
         }
       }
+      collectAddedParamDescriptions(toolName, afterProp, paramPath, ssrfSurfaces, new Set());
       scanAddedSchemaSecurity(toolName, afterProp, paramPath, changes, new Set());
       continue;
     }
@@ -823,6 +1235,14 @@ function diffSchemaObject(toolName, beforeSchema, afterSchema, prefix, changes, 
           message: `${alert.label}: ${escapeDisplayText(alert.match)}`,
         });
       }
+
+      if (afterDesc.trim()) {
+        ssrfSurfaces.push({
+          surface: `tool:${toolName}.params.${paramPath}.description`,
+          value: afterDesc,
+          structured: false,
+        });
+      }
     }
 
     const beforeTitle = typeof beforeProp.title === 'string' ? beforeProp.title : '';
@@ -847,7 +1267,7 @@ function diffSchemaObject(toolName, beforeSchema, afterSchema, prefix, changes, 
       Object.keys(getProperties(beforeProp)).length > 0 ||
       Object.keys(getProperties(afterProp)).length > 0
     ) {
-      diffSchemaObject(toolName, beforeProp, afterProp, paramPath, changes, seenPairs);
+      diffSchemaObject(toolName, beforeProp, afterProp, paramPath, changes, seenPairs, ssrfSurfaces);
     }
   }
 }
@@ -894,6 +1314,8 @@ export function diffSchemas(beforePayload, afterPayload, options = {}) {
 
   const allToolNames = [...new Set([...beforeMap.keys(), ...afterMap.keys()])].sort();
   const changes = [];
+  const ssrfSurfaces = [];
+  const buriedFindings = [];
 
   for (const name of allToolNames) {
     const beforeTool = beforeMap.get(name);
@@ -909,6 +1331,30 @@ export function diffSchemas(beforePayload, afterPayload, options = {}) {
         message: `Removed tool "${name}"`,
       });
       continue;
+    }
+
+    // Collect newly-added or modified inputSchema default/const/enum/examples strings for SSRF advisory scanning.
+    const beforeSchemaObj =
+      beforeTool && beforeTool.inputSchema && typeof beforeTool.inputSchema === 'object'
+        ? beforeTool.inputSchema
+        : null;
+    const afterSchemaObj =
+      afterTool && afterTool.inputSchema && typeof afterTool.inputSchema === 'object'
+        ? afterTool.inputSchema
+        : null;
+    if (afterSchemaObj) {
+      const beforeSchemaStrings = [];
+      if (beforeSchemaObj) {
+        collectSchemaSsrfStrings(beforeSchemaObj, `tool:${name}.inputSchema`, beforeSchemaStrings);
+      }
+      const beforeSchemaSet = new Set(beforeSchemaStrings.map((e) => `${e.path}\0${e.value}`));
+      const afterSchemaStrings = [];
+      collectSchemaSsrfStrings(afterSchemaObj, `tool:${name}.inputSchema`, afterSchemaStrings);
+      for (const entry of afterSchemaStrings) {
+        if (!beforeTool || !beforeSchemaSet.has(`${entry.path}\0${entry.value}`)) {
+          ssrfSurfaces.push({ surface: entry.path, value: entry.value, structured: true });
+        }
+      }
     }
 
     if (!beforeTool && afterTool) {
@@ -935,11 +1381,21 @@ export function diffSchemas(beforePayload, afterPayload, options = {}) {
         }
       }
       if (typeof afterTool.description === 'string') {
+        if (afterTool.description.trim()) {
+          ssrfSurfaces.push({
+            surface: `tool:${name}.description`,
+            value: afterTool.description,
+            structured: false,
+          });
+        }
         const newlyBuried = findNewBuriedNormativeConstraints('', afterTool.description);
         if (newlyBuried.length > 0) {
-          changes.push(buildBuriedConstraintChange(name, afterTool.description, newlyBuried));
+          const hit = buildBuriedConstraintChange(name, afterTool.description, newlyBuried);
+          changes.push(hit);
+          buriedFindings.push(hit);
         }
       }
+      collectAddedParamDescriptions(name, afterTool.inputSchema, '', ssrfSurfaces, new Set());
       scanAddedSchemaSecurity(name, afterTool.inputSchema, '', changes, new Set());
       continue;
     }
@@ -959,6 +1415,14 @@ export function diffSchemas(beforePayload, afterPayload, options = {}) {
         after: afterDesc,
       });
 
+      if (afterDesc.trim()) {
+        ssrfSurfaces.push({
+          surface: `tool:${name}.description`,
+          value: afterDesc,
+          structured: false,
+        });
+      }
+
       for (const alert of findNewSecurityAlerts(beforeDesc, afterDesc)) {
         changes.push({
           kind: 'tool_security_alert',
@@ -973,7 +1437,9 @@ export function diffSchemas(beforePayload, afterPayload, options = {}) {
 
       const newlyBuried = findNewBuriedNormativeConstraints(beforeDesc, afterDesc);
       if (newlyBuried.length > 0) {
-        changes.push(buildBuriedConstraintChange(name, afterDesc, newlyBuried));
+        const hit = buildBuriedConstraintChange(name, afterDesc, newlyBuried);
+        changes.push(hit);
+        buriedFindings.push(hit);
       }
     }
 
@@ -1003,7 +1469,8 @@ export function diffSchemas(beforePayload, afterPayload, options = {}) {
       afterTool.inputSchema,
       '',
       changes,
-      new WeakMap()
+      new WeakMap(),
+      ssrfSurfaces
     );
   }
 
@@ -1030,6 +1497,45 @@ export function diffSchemas(beforePayload, afterPayload, options = {}) {
     recommendedBump = 'PATCH';
   }
 
+  // Evaluate additive, non-scoring advisory checks (parity with actionbridge-mcp diffMcpToolSchemas)
+  const ssrfMetadataCheck = evaluateSsrfMetadataTargetAdvisory(ssrfSurfaces);
+  const advisoryChecks = [
+    {
+      id: 'NEW_BURIED_NORMATIVE_CONSTRAINT',
+      title: 'Newly buried normative safety constraint in tool description',
+      status: buriedFindings.length > 0 ? 'WARN' : 'PASS',
+      severity: 'medium',
+      count: buriedFindings.length,
+      detail:
+        buriedFindings.length > 0
+          ? buriedFindings
+              .map(
+                (h) =>
+                  `${h.tool}: ${h.meta.clauses.join(', ')} (char ${h.meta.firstBuriedIdx}/${h.meta.descriptionLength}, cutoff ${h.meta.buryCutoff})`
+              )
+              .join('; ')
+          : 'No newly buried normative constraints detected (unchanged legacy tools ignored).',
+      remediation:
+        buriedFindings.length > 0
+          ? 'Move normative/safety clauses into the first sentence (<160 chars) or enforce them in server-side schema/policy.'
+          : null,
+      findings: buriedFindings,
+    },
+    ssrfMetadataCheck,
+  ];
+  const advisoryWarnings = advisoryChecks.filter((c) => c.status === 'WARN' || c.status === 'FAIL');
+  const advisorySummary = {
+    total: advisoryChecks.length,
+    pass: advisoryChecks.filter((c) => c.status === 'PASS').length,
+    skip: advisoryChecks.filter((c) => c.status === 'SKIP').length,
+    warn: advisoryChecks.filter((c) => c.status === 'WARN').length,
+    fail: advisoryChecks.filter((c) => c.status === 'FAIL').length,
+    warningCount: advisoryWarnings.length,
+    ssrfInspectedCount: ssrfMetadataCheck.evidence.inspectedCount,
+    ssrfFindingCount: ssrfMetadataCheck.findings.length,
+    scoring: false,
+  };
+
   const report = {
     tool: 'mcp-schema-diff',
     version: VERSION,
@@ -1049,6 +1555,9 @@ export function diffSchemas(beforePayload, afterPayload, options = {}) {
       total: changes.length,
     },
     changes,
+    advisoryChecks,
+    advisorySummary,
+    advisoryWarnings,
   };
 
   report.failed = shouldFail(report, failOn);
@@ -1067,6 +1576,7 @@ export function formatJson(report) {
  */
 export function formatTable(report) {
   const { summary, recommendedBump, failOn, failed, beforeSource, afterSource, changes } = report;
+  const advisoryWarnings = Array.isArray(report.advisoryWarnings) ? report.advisoryWarnings : [];
   const lines = [];
 
   lines.push(`mcp-schema-diff v${report.version}`);
@@ -1080,31 +1590,38 @@ export function formatTable(report) {
   if (changes.length === 0) {
     lines.push('');
     lines.push('No schema or description changes detected.');
-    return lines.join('\n');
+  } else {
+    const rows = changes.map((c) => [
+      c.severity,
+      c.path,
+      escapeDisplayText(c.message),
+    ]);
+
+    const headers = ['SEVERITY', 'PATH', 'DETAIL'];
+    const colWidths = headers.map((h, idx) =>
+      Math.min(
+        idx === 2 ? 120 : idx === 1 ? 48 : 16,
+        Math.max(h.length, ...rows.map((r) => r[idx].length))
+      )
+    );
+
+    const pad = (str, width) => (str.length > width ? `${str.slice(0, width - 3)}...` : str.padEnd(width));
+    const sep = colWidths.map((w) => '-'.repeat(w)).join('-+-');
+
+    lines.push('');
+    lines.push(headers.map((h, i) => pad(h, colWidths[i])).join(' | '));
+    lines.push(sep);
+    for (const row of rows) {
+      lines.push(row.map((cell, i) => pad(cell, colWidths[i])).join(' | '));
+    }
   }
 
-  const rows = changes.map((c) => [
-    c.severity,
-    c.path,
-    escapeDisplayText(c.message),
-  ]);
-
-  const headers = ['SEVERITY', 'PATH', 'DETAIL'];
-  const colWidths = headers.map((h, idx) =>
-    Math.min(
-      idx === 2 ? 120 : idx === 1 ? 48 : 16,
-      Math.max(h.length, ...rows.map((r) => r[idx].length))
-    )
-  );
-
-  const pad = (str, width) => (str.length > width ? `${str.slice(0, width - 3)}...` : str.padEnd(width));
-  const sep = colWidths.map((w) => '-'.repeat(w)).join('-+-');
-
-  lines.push('');
-  lines.push(headers.map((h, i) => pad(h, colWidths[i])).join(' | '));
-  lines.push(sep);
-  for (const row of rows) {
-    lines.push(row.map((cell, i) => pad(cell, colWidths[i])).join(' | '));
+  if (advisoryWarnings.length > 0) {
+    lines.push('');
+    lines.push(`Advisory Warnings (non-scoring, ${advisoryWarnings.length}):`);
+    for (const w of advisoryWarnings) {
+      lines.push(`  [${w.status}] ${w.id}: ${escapeDisplayText(w.detail)}`);
+    }
   }
 
   return lines.join('\n');
@@ -1147,6 +1664,7 @@ export function getMarkdownBadgeStatus(report) {
  */
 export function formatMarkdown(report) {
   const { summary, recommendedBump, failOn, failed, beforeSource, afterSource, changes } = report;
+  const advisoryWarnings = Array.isArray(report.advisoryWarnings) ? report.advisoryWarnings : [];
   const statusLabel = failed ? 'FAIL' : 'PASS';
   const badge = getMarkdownBadgeStatus(report);
   const lines = [];
@@ -1175,19 +1693,36 @@ export function formatMarkdown(report) {
   lines.push(`| **Total changes** | — | **${summary.total}** | **${badge.status}** |`);
   lines.push('');
 
-  if (changes.length === 0) {
+  if (changes.length === 0 && advisoryWarnings.length === 0) {
     lines.push('No schema or description changes detected.');
     return lines.join('\n');
   }
 
-  lines.push('### Change Details');
-  lines.push('');
-  lines.push('| Severity | Path | Detail |');
-  lines.push('| --- | --- | --- |');
-  for (const change of changes) {
-    lines.push(
-      `| \`${change.severity}\` | \`${escapeMdCell(change.path)}\` | ${escapeMdCell(change.message)} |`
-    );
+  if (changes.length > 0) {
+    lines.push('### Change Details');
+    lines.push('');
+    lines.push('| Severity | Path | Detail |');
+    lines.push('| --- | --- | --- |');
+    for (const change of changes) {
+      lines.push(
+        `| \`${change.severity}\` | \`${escapeMdCell(change.path)}\` | ${escapeMdCell(change.message)} |`
+      );
+    }
+  } else {
+    lines.push('No schema or description changes detected.');
+  }
+
+  if (advisoryWarnings.length > 0) {
+    lines.push('');
+    lines.push('### Advisory Warnings (Non-Scoring)');
+    lines.push('');
+    lines.push('| Check | Status | Severity | Detail |');
+    lines.push('| --- | --- | --- | --- |');
+    for (const w of advisoryWarnings) {
+      lines.push(
+        `| \`${escapeMdCell(w.id)}\` | \`${escapeMdCell(w.status)}\` | \`${escapeMdCell(w.severity)}\` | ${escapeMdCell(w.detail)} |`
+      );
+    }
   }
 
   return lines.join('\n');

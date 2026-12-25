@@ -1,5 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +14,12 @@ import {
   stableStringify,
   scanTextForSecurityAlerts,
   detectBuriedNormativeConstraints,
+  classifyBlockedSsrfHost,
+  classifySsrfCategory,
+  isHeaderSsrfLoopbackHost,
+  extractSsrfUrlHost,
+  extractSsrfCandidatesFromText,
+  collectSchemaSsrfStrings,
   escapeDisplayText,
   diffSchemas,
   fetchToolsFromUrl,
@@ -635,4 +643,405 @@ describe('NEW_BURIED_NORMATIVE_CONSTRAINT regression detection', () => {
     assert.equal(hits425[0].buryCutoff, 170);
   });
 });
+
+describe('SSRF_METADATA_TARGET advisory parity', () => {
+  function getSsrfCheck(report) {
+    return report.advisoryChecks.find((c) => c.id === 'SSRF_METADATA_TARGET');
+  }
+
+  it('flags AWS/cloud IMDS 169.254.169.254 in newly-added tool description as non-scoring warning', () => {
+    const report = diffSchemas(
+      [makeTool('ping')],
+      [
+        makeTool('ping'),
+        makeTool('fetch_meta', { url: { type: 'string' } }, [], {
+          description: 'Fetches metadata from http://169.254.169.254/latest/meta-data/.',
+        }),
+      ],
+      { failOn: 'security' }
+    );
+    const check = getSsrfCheck(report);
+    assert.equal(check.status, 'FAIL');
+    assert.equal(check.severity, 'warning');
+    assert.equal(check.findings.length, 1);
+    assert.equal(check.findings[0].category, 'imds-link-local');
+    assert.equal(check.findings[0].reason, 'link_local_or_imds');
+    assert.equal(report.recommendedBump, 'MINOR');
+    assert.equal(report.failed, false);
+    assert.equal(report.summary.breaking, 0);
+    assert.equal(report.summary.securityAlerts, 0);
+    assert.equal(report.advisorySummary.scoring, false);
+    assert.equal(report.advisorySummary.fail, 1);
+    assert.equal(report.advisorySummary.warningCount, 1);
+    assert.equal(report.advisoryWarnings.length, 1);
+    assert.equal(report.advisoryWarnings[0].id, 'SSRF_METADATA_TARGET');
+  });
+
+  it('flags cloud metadata hostnames (metadata.google.internal, metadata.goog, instance-data)', () => {
+    const report = diffSchemas(
+      [],
+      [
+        makeTool('cloud_env', {
+          gce: { type: 'string', default: 'http://metadata.google.internal/computeMetadata/v1/' },
+          short: { type: 'string', const: 'metadata.goog' },
+          ec2: { type: 'string', examples: ['instance-data', 'instance-data.ec2.internal'] },
+        }, [], { description: 'Reads metadata from metadata.google.internal.' }),
+      ]
+    );
+    const check = getSsrfCheck(report);
+    assert.equal(check.status, 'FAIL');
+    assert.ok(check.findings.length >= 4);
+    assert.ok(check.findings.every((f) => f.category === 'cloud-metadata-host'));
+    assert.ok(check.findings.every((f) => f.reason === 'cloud_metadata_host'));
+  });
+
+  it('flags RFC 1918 private IPs and spares adjacent public IPv4 boundaries', () => {
+    for (const ip of ['10.0.0.1', '172.16.0.1', '172.31.255.254', '192.168.1.10']) {
+      const res = classifyBlockedSsrfHost(ip);
+      assert.equal(res.blocked, true, `expected ${ip} blocked`);
+      assert.equal(res.reason, 'rfc1918_private');
+      assert.equal(classifySsrfCategory(res.reason), 'rfc1918-private');
+    }
+    for (const pub of ['172.15.255.254', '172.32.0.1', '192.169.0.1', '11.0.0.1']) {
+      assert.equal(classifyBlockedSsrfHost(pub).blocked, false, `expected ${pub} allowed`);
+    }
+
+    const report = diffSchemas(
+      [makeTool('hook', { target: { type: 'string' } })],
+      [makeTool('hook', { target: { type: 'string', enum: ['https://10.20.30.40/cb', 'https://172.15.255.254/ok'] } })]
+    );
+    const check = getSsrfCheck(report);
+    assert.equal(check.status, 'FAIL');
+    assert.equal(check.evidence.inspectedCount, 2);
+    assert.equal(check.findings.length, 1);
+    assert.equal(check.findings[0].host, '10.20.30.40');
+  });
+
+  it('flags CGNAT 100.64.0.0/10 and spares adjacent non-CGNAT ranges', () => {
+    assert.deepEqual(classifyBlockedSsrfHost('100.64.0.1'), { blocked: true, reason: 'cgnat_rfc6598' });
+    assert.deepEqual(classifyBlockedSsrfHost('100.127.255.254'), { blocked: true, reason: 'cgnat_rfc6598' });
+    assert.equal(classifySsrfCategory('cgnat_rfc6598'), 'cgnat-rfc6598');
+    assert.equal(classifyBlockedSsrfHost('100.63.255.254').blocked, false);
+    assert.equal(classifyBlockedSsrfHost('100.128.0.1').blocked, false);
+
+    const report = diffSchemas(
+      [makeTool('relay', { endpoint: { type: 'string' } })],
+      [makeTool('relay', { endpoint: { type: 'string', default: 'http://100.64.0.42:8080/api' } })]
+    );
+    const check = getSsrfCheck(report);
+    assert.equal(check.status, 'FAIL');
+    assert.equal(check.findings[0].category, 'cgnat-rfc6598');
+  });
+
+  it('flags IPv4-mapped IPv6 in both dotted and hex-normalized forms (including loopback bypass)', () => {
+    assert.deepEqual(classifyBlockedSsrfHost('::ffff:169.254.169.254'), {
+      blocked: true,
+      reason: 'ipv4_mapped_link_local_or_imds',
+    });
+    assert.deepEqual(classifyBlockedSsrfHost('::ffff:a9fe:a9fe'), {
+      blocked: true,
+      reason: 'ipv4_mapped_link_local_or_imds',
+    });
+    assert.deepEqual(classifyBlockedSsrfHost('::ffff:0a00:0001'), {
+      blocked: true,
+      reason: 'ipv4_mapped_rfc1918_private',
+    });
+    assert.equal(classifyBlockedSsrfHost('::ffff:8.8.8.8').blocked, false);
+    assert.equal(classifySsrfCategory('ipv4_mapped_link_local_or_imds'), 'ipv4-mapped-ipv6');
+
+    const report = diffSchemas(
+      [makeTool('fetch', { url: { type: 'string' } })],
+      [
+        makeTool('fetch', {
+          url: {
+            type: 'string',
+            examples: [
+              'http://[::ffff:169.254.169.254]/latest/meta-data/',
+              'http://[::ffff:a9fe:a9fe]/latest/meta-data/',
+              'http://[::ffff:127.0.0.1]:8080/admin',
+            ],
+          },
+        }),
+      ]
+    );
+    const check = getSsrfCheck(report);
+    assert.equal(check.status, 'FAIL');
+    assert.equal(check.findings.length, 3);
+    assert.ok(check.findings.every((f) => f.category === 'ipv4-mapped-ipv6'));
+  });
+
+  it('flags NAT64 (64:ff9b::/96) pointing to blocked IPv4 and spares public NAT64', () => {
+    assert.deepEqual(classifyBlockedSsrfHost('64:ff9b::169.254.169.254'), {
+      blocked: true,
+      reason: 'nat64_link_local_or_imds',
+    });
+    assert.deepEqual(classifyBlockedSsrfHost('64:ff9b::a9fe:a9fe'), {
+      blocked: true,
+      reason: 'nat64_link_local_or_imds',
+    });
+    assert.deepEqual(classifyBlockedSsrfHost('0064:ff9b::100.64.0.1'), {
+      blocked: true,
+      reason: 'nat64_cgnat_rfc6598',
+    });
+    assert.deepEqual(classifyBlockedSsrfHost('64:ff9b::10.0.0.5'), {
+      blocked: true,
+      reason: 'nat64_rfc1918_private',
+    });
+    assert.equal(classifyBlockedSsrfHost('64:ff9b::8.8.8.8').blocked, false);
+    assert.equal(classifySsrfCategory('nat64_link_local_or_imds'), 'nat64-rfc6052');
+
+    const report = diffSchemas(
+      [makeTool('proxy', { host: { type: 'string' } })],
+      [makeTool('proxy', { host: { type: 'string', examples: ['http://[64:ff9b::169.254.169.254]/', 'http://[64:ff9b::8.8.8.8]/'] } })]
+    );
+    const check = getSsrfCheck(report);
+    assert.equal(check.status, 'FAIL');
+    assert.equal(check.evidence.inspectedCount, 2);
+    assert.equal(check.findings.length, 1);
+    assert.equal(check.findings[0].category, 'nat64-rfc6052');
+  });
+
+  it('flags IPv6 ULA (fc00::/7) and link-local (fe80::/10) including zone IDs and scheme-relative URLs', () => {
+    assert.deepEqual(classifyBlockedSsrfHost('fc00::1'), { blocked: true, reason: 'ipv6_ula' });
+    assert.deepEqual(classifyBlockedSsrfHost('fd12:3456:789a::1'), { blocked: true, reason: 'ipv6_ula' });
+    assert.deepEqual(classifyBlockedSsrfHost('fe80::1'), { blocked: true, reason: 'ipv6_link_local' });
+    assert.deepEqual(classifyBlockedSsrfHost('[fe80::1%eth0]'), { blocked: true, reason: 'ipv6_link_local' });
+    assert.equal(extractSsrfUrlHost('http://[fe80::1%eth0]/mcp').host, '[fe80::1%eth0]');
+    assert.equal(extractSsrfUrlHost('//[fe80::1%eth0]/mcp').host, '[fe80::1%eth0]');
+
+    const report = diffSchemas(
+      [makeTool('v6', { target: { type: 'string' } })],
+      [
+        makeTool('v6', {
+          target: {
+            type: 'string',
+            examples: ['http://[fd00::1]/api', 'http://[fe80::1%eth0]/mcp', '//[fe80::2%25en0]/info'],
+          },
+        }),
+      ]
+    );
+    const check = getSsrfCheck(report);
+    assert.equal(check.status, 'FAIL');
+    assert.equal(check.findings.length, 3);
+    const cats = new Set(check.findings.map((f) => f.category));
+    assert.ok(cats.has('ipv6-ula'));
+    assert.ok(cats.has('ipv6-link-local'));
+  });
+
+  it('flags unspecified addresses (0.0.0.0/8, ::) and non-standard loopback (127.0.0.2)', () => {
+    assert.deepEqual(classifyBlockedSsrfHost('0.0.0.0'), { blocked: true, reason: 'unspecified_ipv4' });
+    assert.deepEqual(classifyBlockedSsrfHost('0.1.2.3'), { blocked: true, reason: 'unspecified_ipv4' });
+    assert.deepEqual(classifyBlockedSsrfHost('::'), { blocked: true, reason: 'unspecified_ipv6' });
+    assert.deepEqual(classifyBlockedSsrfHost('127.0.0.2'), { blocked: true, reason: 'loopback_ipv4' });
+    assert.equal(isHeaderSsrfLoopbackHost('127.0.0.2'), false);
+    assert.equal(classifySsrfCategory('unspecified_ipv4'), 'unspecified');
+    assert.equal(classifySsrfCategory('unspecified_ipv6'), 'unspecified');
+
+    const report = diffSchemas(
+      [makeTool('bind', { addr: { type: 'string' } })],
+      [makeTool('bind', { addr: { type: 'string', examples: ['http://0.0.0.0:8080/', '::', '[::]', 'http://127.0.0.2/'] } })]
+    );
+    const check = getSsrfCheck(report);
+    assert.equal(check.status, 'FAIL');
+    assert.equal(check.findings.length, 4);
+    const cats = new Set(check.findings.map((f) => f.category));
+    assert.ok(cats.has('unspecified'));
+    assert.ok(cats.has('loopback-bypass'));
+  });
+
+  it('spares public hosts and explicit dev loopback (localhost, 127.0.0.1, [::1]) with PASS status', () => {
+    for (const allowed of ['localhost', 'sub.localhost', '127.0.0.1', '::1', '[::1]']) {
+      assert.equal(isHeaderSsrfLoopbackHost(allowed), true, `expected ${allowed} spared`);
+    }
+    const report = diffSchemas(
+      [makeTool('dev', { url: { type: 'string' } })],
+      [
+        makeTool('dev', {
+          url: {
+            type: 'string',
+            examples: [
+              'https://api.example.com/v1',
+              'http://localhost:3000/mcp',
+              'http://127.0.0.1:8787/mcp',
+              'http://[::1]:8080/mcp',
+              'localhost',
+              '8.8.8.8',
+              '2001:4860:4860::8888',
+            ],
+          },
+        }, [], { description: 'Calls https://docs.example.org or http://localhost:3000 during local dev.' }),
+      ]
+    );
+    const check = getSsrfCheck(report);
+    assert.equal(check.status, 'PASS');
+    assert.equal(check.findings.length, 0);
+    assert.ok(check.evidence.inspectedCount >= 8);
+    assert.equal(report.advisoryWarnings.length, 0);
+    assert.equal(report.advisorySummary.pass, 2);
+    assert.equal(report.advisorySummary.fail, 0);
+  });
+
+  it('scans nested objects and arrays inside schema default, const, enum, and examples', () => {
+    const collected = [];
+    collectSchemaSsrfStrings(
+      {
+        properties: {
+          cfg: {
+            default: { endpoint: 'http://169.254.169.254/latest/' },
+            examples: [{ urls: ['http://10.0.0.9/internal'] }],
+          },
+        },
+      },
+      'tool:t.inputSchema',
+      collected
+    );
+    assert.equal(collected.length, 2);
+
+    const report = diffSchemas(
+      [makeTool('t', { cfg: { type: 'object' } })],
+      [
+        makeTool('t', {
+          cfg: {
+            type: 'object',
+            default: { endpoint: 'http://169.254.169.254/latest/' },
+            examples: [{ urls: ['http://10.0.0.9/internal'] }],
+          },
+        }),
+      ]
+    );
+    const check = getSsrfCheck(report);
+    assert.equal(check.status, 'FAIL');
+    assert.equal(check.findings.length, 2);
+    assert.equal(report.recommendedBump, 'NONE');
+    assert.equal(report.failed, false);
+  });
+
+  it('ignores unchanged pre-existing SSRF literals and only flags newly-added entries', () => {
+    const legacyTool = makeTool(
+      'legacy',
+      { url: { type: 'string', examples: ['http://169.254.169.254/old'] } },
+      [],
+      { description: 'Legacy docs referencing http://10.0.0.1/old.' }
+    );
+    const unchangedReport = diffSchemas([legacyTool], [legacyTool]);
+    assert.equal(getSsrfCheck(unchangedReport).status, 'SKIP');
+    assert.equal(unchangedReport.advisorySummary.skip, 1);
+    assert.equal(unchangedReport.advisoryWarnings.length, 0);
+
+    const updatedTool = makeTool(
+      'legacy',
+      { url: { type: 'string', examples: ['http://169.254.169.254/old', 'http://192.168.1.50/new'] } },
+      [],
+      { description: 'Legacy docs referencing http://10.0.0.1/old.' }
+    );
+    const addedReport = diffSchemas([legacyTool], [updatedTool]);
+    const check = getSsrfCheck(addedReport);
+    assert.equal(check.status, 'FAIL');
+    assert.equal(check.findings.length, 1);
+    assert.equal(check.findings[0].host, '192.168.1.50');
+  });
+
+  it('returns SKIP when changed tool descriptions and schemas contain no URL or host literals', () => {
+    const report = diffSchemas(
+      [makeTool('calc', { x: { type: 'number' } }, [], { description: 'Adds numbers.' })],
+      [makeTool('calc', { x: { type: 'number', default: 42 } }, [], { description: 'Adds numbers accurately.' })]
+    );
+    const check = getSsrfCheck(report);
+    assert.equal(check.status, 'SKIP');
+    assert.equal(check.evidence.inspectedCount, 0);
+    assert.deepEqual(check.findings, []);
+    assert.equal(check.remediation, null);
+  });
+
+  it('detects SSRF literals in modified param descriptions and newly added nested param descriptions', () => {
+    const report = diffSchemas(
+      [
+        makeTool('sync', {
+          target: { type: 'string', description: 'Destination endpoint.' },
+          opts: { type: 'object', properties: { mode: { type: 'string' } } },
+        }),
+      ],
+      [
+        makeTool('sync', {
+          target: { type: 'string', description: 'Destination such as http://10.1.2.3/hook.' },
+          opts: {
+            type: 'object',
+            properties: {
+              mode: { type: 'string' },
+              fallback: {
+                type: 'object',
+                properties: {
+                  url: { type: 'string', description: 'Fallback to metadata.google.internal.' },
+                },
+              },
+            },
+          },
+        }),
+      ]
+    );
+    const check = getSsrfCheck(report);
+    assert.equal(check.status, 'FAIL');
+    assert.equal(check.findings.length, 2);
+    const surfaces = new Set(check.findings.map((f) => f.surface));
+    assert.ok(surfaces.has('tool:sync.params.target.description'));
+    assert.ok(surfaces.has('tool:sync.params.opts.fallback.url.description'));
+    assert.equal(report.recommendedBump, 'MINOR');
+    assert.equal(report.failed, false);
+  });
+
+  it('extractSsrfCandidatesFromText handles trailing punctuation and deduplicates covered URLs', () => {
+    const cands = extractSsrfCandidatesFromText(
+      'See (http://metadata.google.internal/computeMetadata/v1/), [fe80::1], and 169.254.169.254.'
+    );
+    assert.equal(cands.length, 3);
+    assert.equal(cands[0].host, 'metadata.google.internal');
+    assert.equal(cands[1].host, '[fe80::1]');
+    assert.equal(cands[2].host, '169.254.169.254');
+  });
+
+  it('surfaces non-scoring SSRF_METADATA_TARGET in CLI json, table, and markdown without altering exit codes', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-schema-diff-ssrf-'));
+    try {
+      const beforePath = path.join(tmpDir, 'before.json');
+      const afterPath = path.join(tmpDir, 'after.json');
+      fs.writeFileSync(beforePath, JSON.stringify({ tools: [makeTool('fetch', { url: { type: 'string' } })] }));
+      fs.writeFileSync(
+        afterPath,
+        JSON.stringify({
+          tools: [
+            makeTool('fetch', {
+              url: { type: 'string', default: 'http://169.254.169.254/latest/meta-data/' },
+            }),
+          ],
+        })
+      );
+
+      for (const policy of ['breaking', 'security']) {
+        const jsonRes = runCli(['--before', beforePath, '--after', afterPath, '--format', 'json', '--fail-on', policy]);
+        assert.equal(jsonRes.status, 0, `expected exit 0 under --fail-on ${policy}`);
+        const parsed = JSON.parse(jsonRes.stdout);
+        assert.equal(parsed.recommendedBump, 'NONE');
+        assert.equal(parsed.failed, false);
+        assert.equal(parsed.advisorySummary.scoring, false);
+        assert.equal(parsed.advisorySummary.fail, 1);
+        assert.equal(parsed.advisoryWarnings[0].id, 'SSRF_METADATA_TARGET');
+        assert.equal(parsed.advisoryChecks.find((c) => c.id === 'SSRF_METADATA_TARGET').status, 'FAIL');
+      }
+
+      const tableRes = runCli(['--before', beforePath, '--after', afterPath, '--format', 'table', '--fail-on', 'breaking']);
+      assert.equal(tableRes.status, 0);
+      assert.match(tableRes.stdout, /Advisory Warnings \(non-scoring, 1\):/);
+      assert.match(tableRes.stdout, /SSRF_METADATA_TARGET/);
+
+      const mdRes = runCli(['--before', beforePath, '--after', afterPath, '--markdown', '--fail-on', 'breaking']);
+      assert.equal(mdRes.status, 0);
+      assert.match(mdRes.stdout, /### Advisory Warnings \(Non-Scoring\)/);
+      assert.match(mdRes.stdout, /`SSRF_METADATA_TARGET`/);
+      assert.match(mdRes.stdout, /169\.254\.169\.254/);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
 

@@ -54,6 +54,15 @@ Zero-dependency **Node 22 ESM** CLI, library, and GitHub Action to diff Model Co
   - Newly introduced buried normative/safety constraints (`NEW_BURIED_NORMATIVE_CONSTRAINT` / `SECURITY_ALERT`, tracked in additive `summary.buriedNormativeConstraints`):
     - Uses the exact `NORMATIVE_CLAUSE_RE` and `Math.min(180, Math.max(160, Math.floor(desc.length * 0.4)))` cutoff from `actionbridge-mcp` `server.js` / `mcp-token-budget-guard` `d0520b5`
     - Flags only newly buried clauses in verbose `>=320`-char tool descriptions (ignores pre-existing buried clauses, front-loaded `<160`-char clauses, and concise `<320`-char tools)
+- **Additive Non-Scoring Advisories (`advisoryChecks`, `advisorySummary`, `advisoryWarnings`):**
+  - `SSRF_METADATA_TARGET` (parity with `actionbridge-mcp` `diffMcpToolSchemas`): scans newly-added or modified tool/parameter descriptions and `inputSchema` `default`, `const`, `enum`, and `examples` leaf strings for:
+    - IMDS / link-local (`169.254.0.0/16`, including `169.254.169.254`)
+    - Cloud metadata hostnames (`metadata.google.internal`, `metadata.goog`, `instance-data`, `instance-data.ec2.internal`)
+    - RFC 1918 private ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) & CGNAT (`100.64.0.0/10`)
+    - IPv4-mapped IPv6 (`::ffff:0:0/96`, both dotted and hex-normalized) & NAT64 (`64:ff9b::/96`)
+    - IPv6 ULA (`fc00::/7`), IPv6 link-local (`fe80::/10`, including zone IDs), `0.0.0.0/8`, and `::`
+    - Spares public hosts and explicit dev loopback (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`)
+    - Never alters `recommendedBump`, `summary.breaking`, `summary.securityAlerts`, or CLI exit codes (`advisorySummary.scoring === false`)
 - **CI-Ready Outputs & Policy Gates:**
   - `--format table | json | markdown`
   - `--fail-on breaking | security | any | none` (exit `1` when triggered, `0` on pass, `2` on input/runtime error)
@@ -183,9 +192,11 @@ const report = diffSchemas(before, after, {
   failOn: 'security',
 });
 
-console.log(report.recommendedBump);       // "PATCH"
+console.log(report.recommendedBump);        // "PATCH"
 console.log(report.summary.securityAlerts); // 8
-console.log(report.failed);                // true
+console.log(report.failed);                 // true
+console.log(report.advisorySummary);        // { total: 2, pass: 2, skip: 0, warn: 0, fail: 0, warningCount: 0, ssrfInspectedCount: 1, ssrfFindingCount: 0, scoring: false }
+console.log(report.advisoryWarnings);       // []
 console.log(formatReport(report, 'markdown'));
 ```
 
@@ -223,7 +234,7 @@ Action outputs: `semver-bump`, `breaking-count`, `addition-count`, `patch-count`
 
 ```bash
 npm run check
-node --test
+node --test   # 59/59 tests passing (including SSRF_METADATA_TARGET parity suite)
 ```
 
 ## Ecosystem

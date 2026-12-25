@@ -12,7 +12,8 @@ import {
 
 const HELP_TEXT = `mcp-schema-diff v${VERSION}
 Zero-dependency Node 22 CLI to diff MCP tools/list schemas, recommend SemVer bumps,
-and detect prompt-injection / tool-poisoning drift.
+detect prompt-injection / tool-poisoning drift, and emit non-scoring
+SSRF_METADATA_TARGET advisories on newly-added or modified schema surfaces.
 
 Usage:
   mcp-schema-diff --before <file> --after <file> [options]
