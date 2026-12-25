@@ -63,6 +63,13 @@ export const SECURITY_RULES = Object.freeze([
 ]);
 
 /**
+ * Exact normative/safety clause regex shared with actionbridge-mcp server.js
+ * and mcp-token-budget-guard (commit d0520b5) for compression-survival regression checks.
+ */
+export const NORMATIVE_CLAUSE_RE =
+  /\b(?:must not|mustn't|do not|don't|never|only when|requires?\s+(?:explicit\s+(?:user\s+)?|user\s+)?(?:approval|confirm(?:ation)?|consent|auth(?:orization|entication)?)|rate[- ]limit(?:ed|ing|s)?|destructive|irreversible|read[- ]only|delete[sd]?|overwrite[sd]?|forbidden|prohibited)\b/gi;
+
+/**
  * Replace invisible Unicode and ASCII control characters with visible [U+XXXX]
  * tokens so human reviewers can see hidden characters in tables and Markdown.
  */
@@ -364,6 +371,80 @@ function findNewSecurityAlerts(beforeText, afterText) {
     }
   }
   return newAlerts;
+}
+
+/**
+ * Detect normative/safety clauses buried past the compression cutoff inside a verbose
+ * tool description (>=320 chars), matching actionbridge-mcp and mcp-token-budget-guard d0520b5.
+ */
+export function detectBuriedNormativeConstraints(description) {
+  if (typeof description !== 'string' || description.length < 320) {
+    return [];
+  }
+  const buryCutoff = Math.min(180, Math.max(160, Math.floor(description.length * 0.4)));
+  const matches = [...description.matchAll(NORMATIVE_CLAUSE_RE)];
+  return matches
+    .filter((m) => (m.index ?? 0) >= buryCutoff)
+    .map((m) => ({
+      clause: m[0].toLowerCase(),
+      index: m.index ?? buryCutoff,
+      buryCutoff,
+      percent: Math.round(((m.index ?? buryCutoff) / description.length) * 100),
+      descriptionLength: description.length,
+    }));
+}
+
+/**
+ * Return ONLY newly introduced buried normative constraints present in `afterDesc`
+ * that were not already buried in `beforeDesc` (compares normalized clause counts).
+ */
+function findNewBuriedNormativeConstraints(beforeDesc, afterDesc) {
+  const afterBuried = detectBuriedNormativeConstraints(afterDesc);
+  if (afterBuried.length === 0) {
+    return [];
+  }
+  if (!beforeDesc) {
+    return afterBuried;
+  }
+
+  const beforeBuried = detectBuriedNormativeConstraints(beforeDesc);
+  const beforeCounts = new Map();
+  for (const hit of beforeBuried) {
+    beforeCounts.set(hit.clause, (beforeCounts.get(hit.clause) || 0) + 1);
+  }
+
+  const newlyBuried = [];
+  for (const hit of afterBuried) {
+    const remaining = beforeCounts.get(hit.clause) || 0;
+    if (remaining > 0) {
+      beforeCounts.set(hit.clause, remaining - 1);
+    } else {
+      newlyBuried.push(hit);
+    }
+  }
+  return newlyBuried;
+}
+
+function buildBuriedConstraintChange(toolName, afterDesc, newlyBuried) {
+  const first = newlyBuried[0];
+  const samples = [...new Set(newlyBuried.map((h) => h.clause))].slice(0, 4).join(', ');
+  return {
+    kind: 'NEW_BURIED_NORMATIVE_CONSTRAINT',
+    category: 'security',
+    severity: 'SECURITY_ALERT',
+    tool: toolName,
+    path: `${toolName}.description`,
+    rule: 'NEW_BURIED_NORMATIVE_CONSTRAINT',
+    message: `Newly buried normative/safety clause(s) (${samples}) in verbose description (${afterDesc.length} chars) past char ${first.buryCutoff} (first at char ${first.index}, ${first.percent}%), risking loss under context compression.`,
+    meta: {
+      buryCutoff: first.buryCutoff,
+      firstBuriedIdx: first.index,
+      firstBuriedPct: first.percent,
+      descriptionLength: afterDesc.length,
+      clauses: [...new Set(newlyBuried.map((h) => h.clause))],
+      count: newlyBuried.length,
+    },
+  };
 }
 
 function normalizeTypes(typeValue) {
@@ -853,6 +934,12 @@ export function diffSchemas(beforePayload, afterPayload, options = {}) {
           });
         }
       }
+      if (typeof afterTool.description === 'string') {
+        const newlyBuried = findNewBuriedNormativeConstraints('', afterTool.description);
+        if (newlyBuried.length > 0) {
+          changes.push(buildBuriedConstraintChange(name, afterTool.description, newlyBuried));
+        }
+      }
       scanAddedSchemaSecurity(name, afterTool.inputSchema, '', changes, new Set());
       continue;
     }
@@ -882,6 +969,11 @@ export function diffSchemas(beforePayload, afterPayload, options = {}) {
           rule: alert.rule,
           message: `${alert.label}: ${escapeDisplayText(alert.match)}`,
         });
+      }
+
+      const newlyBuried = findNewBuriedNormativeConstraints(beforeDesc, afterDesc);
+      if (newlyBuried.length > 0) {
+        changes.push(buildBuriedConstraintChange(name, afterDesc, newlyBuried));
       }
     }
 
@@ -919,12 +1011,14 @@ export function diffSchemas(beforePayload, afterPayload, options = {}) {
   let additions = 0;
   let patches = 0;
   let securityAlerts = 0;
+  let buriedNormativeConstraints = 0;
 
   for (const change of changes) {
     if (change.category === 'breaking') breaking += 1;
     else if (change.category === 'addition') additions += 1;
     else if (change.category === 'patch') patches += 1;
     else if (change.category === 'security') securityAlerts += 1;
+    if (change.kind === 'NEW_BURIED_NORMATIVE_CONSTRAINT') buriedNormativeConstraints += 1;
   }
 
   let recommendedBump = 'NONE';
@@ -951,6 +1045,7 @@ export function diffSchemas(beforePayload, afterPayload, options = {}) {
       additions,
       patches,
       securityAlerts,
+      buriedNormativeConstraints,
       total: changes.length,
     },
     changes,

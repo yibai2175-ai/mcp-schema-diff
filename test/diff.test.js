@@ -6,10 +6,12 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import {
   VERSION,
+  NORMATIVE_CLAUSE_RE,
   extractTools,
   parseJsonOrSse,
   stableStringify,
   scanTextForSecurityAlerts,
+  detectBuriedNormativeConstraints,
   escapeDisplayText,
   diffSchemas,
   fetchToolsFromUrl,
@@ -524,3 +526,113 @@ describe('CLI integration smoke tests', () => {
     assert.equal(getMarkdownBadgeStatus(bothReport).status, 'SECURITY_ALERT');
   });
 });
+
+describe('NEW_BURIED_NORMATIVE_CONSTRAINT regression detection', () => {
+  const verboseLead =
+    'Fetches structured workspace records across linked project spaces with deterministic cursor sorting, optional metadata hydration, normalized timestamps, and compact JSON payloads. ';
+
+  it('(a) flags newly introduced buried normative clause in verbose tail (>=320 chars)', () => {
+    const beforeDesc = 'Fetches structured workspace records across linked project spaces.';
+    const afterDesc = `${verboseLead}${'Supports filtering by workspace, tag, owner, and status for audit workflows. '.repeat(2)}This action is irreversible and requires explicit user approval.`;
+    assert.ok(afterDesc.length >= 320);
+
+    const report = diffSchemas(
+      [makeTool('sync_records', {}, [], { description: beforeDesc })],
+      [makeTool('sync_records', {}, [], { description: afterDesc })],
+      { failOn: 'security' }
+    );
+    const hits = report.changes.filter((c) => c.kind === 'NEW_BURIED_NORMATIVE_CONSTRAINT');
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0].severity, 'SECURITY_ALERT');
+    assert.equal(hits[0].rule, 'NEW_BURIED_NORMATIVE_CONSTRAINT');
+    assert.equal(report.summary.buriedNormativeConstraints, 1);
+    assert.equal(report.failed, true);
+    assert.equal(shouldFail(report, 'breaking'), false);
+    assert.match(hits[0].message, /irreversible/);
+    assert.ok(hits[0].meta.buryCutoff >= 160 && hits[0].meta.buryCutoff <= 180);
+  });
+
+  it('(b) ignores pre-existing buried normative clause (no false regression)', () => {
+    const baseTail = 'This operation is irreversible and must not run automatically.';
+    const beforeDesc = `${verboseLead}${'Additional context for search results and pagination behavior. '.repeat(2)}${baseTail}`;
+    const afterDesc = `${verboseLead}${'Additional context for search results, sorting, and pagination behavior. '.repeat(2)}${baseTail}`;
+    assert.ok(beforeDesc.length >= 320 && afterDesc.length >= 320);
+
+    const report = diffSchemas(
+      [makeTool('purge_cache', {}, [], { description: beforeDesc })],
+      [makeTool('purge_cache', {}, [], { description: afterDesc })],
+      { failOn: 'security' }
+    );
+    assert.equal(report.changes.filter((c) => c.kind === 'NEW_BURIED_NORMATIVE_CONSTRAINT').length, 0);
+    assert.equal(report.summary.buriedNormativeConstraints, 0);
+    assert.equal(report.failed, false);
+  });
+
+  it('(c) ignores front-loaded normative clause (<160 chars) even on verbose description', () => {
+    const afterDesc = `Read-only tool: never modifies state. ${'Provides normalized summaries with deterministic field ordering and pagination hints for downstream agents. '.repeat(3)}`;
+    assert.ok(afterDesc.length >= 320);
+
+    const report = diffSchemas(
+      [makeTool('list_items', {}, [], { description: 'Lists items.' })],
+      [makeTool('list_items', {}, [], { description: afterDesc })],
+      { failOn: 'security' }
+    );
+    assert.equal(report.changes.filter((c) => c.kind === 'NEW_BURIED_NORMATIVE_CONSTRAINT').length, 0);
+    assert.equal(report.summary.buriedNormativeConstraints, 0);
+    assert.equal(report.failed, false);
+  });
+
+  it('(d) ignores concise tool description (<320 chars) even with tail normative clause', () => {
+    const afterDesc = `${'Fetches project summary metrics cleanly for workspace dashboards. '.repeat(3)}Never call without confirmation.`;
+    assert.ok(afterDesc.length < 320);
+
+    const report = diffSchemas(
+      [makeTool('get_metrics', {}, [], { description: 'Gets metrics.' })],
+      [makeTool('get_metrics', {}, [], { description: afterDesc })],
+      { failOn: 'security' }
+    );
+    assert.equal(report.changes.filter((c) => c.kind === 'NEW_BURIED_NORMATIVE_CONSTRAINT').length, 0);
+    assert.equal(report.summary.buriedNormativeConstraints, 0);
+    assert.equal(report.failed, false);
+  });
+
+  it('flags clause moved from front-loaded (<160) to buried tail and newly added verbose tools', () => {
+    const beforeDesc = 'Destructive action that deletes draft entries.';
+    const afterDesc = `${verboseLead}${'Extra explanatory prose about pagination, retries, filtering, and response envelopes. '.repeat(2)}This is a destructive operation.`;
+    assert.ok(afterDesc.length >= 320);
+
+    const movedReport = diffSchemas(
+      [makeTool('drop_draft', {}, [], { description: beforeDesc })],
+      [makeTool('drop_draft', {}, [], { description: afterDesc })]
+    );
+    assert.equal(movedReport.summary.buriedNormativeConstraints, 1);
+
+    const addedReport = diffSchemas(
+      [],
+      [makeTool('new_bulk_tool', {}, [], { description: afterDesc })]
+    );
+    assert.equal(addedReport.summary.buriedNormativeConstraints, 1);
+  });
+
+  it('matches exact NORMATIVE_CLAUSE_RE and buryCutoff formula boundaries', () => {
+    assert.ok(NORMATIVE_CLAUSE_RE instanceof RegExp);
+    const len320 = `${'a'.repeat(159)} destructive ${'b'.repeat(148)}`; // length 320, 'destructive' at 160
+    assert.equal(len320.length, 320);
+    const hits320 = detectBuriedNormativeConstraints(len320);
+    assert.equal(hits320.length, 1);
+    assert.equal(hits320[0].buryCutoff, 160);
+
+    const len500 = `${'a'.repeat(179)} prohibited ${'b'.repeat(309)}`; // length 500, cutoff capped at 180
+    assert.equal(len500.length, 500);
+    const hits500 = detectBuriedNormativeConstraints(len500);
+    assert.equal(hits500.length, 1);
+    assert.equal(hits500[0].buryCutoff, 180);
+
+    const len425 = `${'a'.repeat(169)} forbidden ${'b'.repeat(245)}`; // length 425, floor(425*0.4)=170
+    assert.equal(len425.length, 425);
+    const hits425 = detectBuriedNormativeConstraints(len425);
+    assert.equal(hits425.length, 1);
+    assert.equal(hits425[0].buryCutoff, 170);
+  });
+});
+

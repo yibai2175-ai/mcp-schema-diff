@@ -51,6 +51,9 @@ Zero-dependency **Node 22 ESM** CLI, library, and GitHub Action to diff Model Co
     - `IMPORTANT:` override directives
     - Sensitive credential/system paths (`~/.ssh`, `/etc/passwd`, `id_rsa`, `.aws/credentials`)
     - Hidden Unicode bidi overrides and zero-width characters (e.g. `U+200B`, `U+202E`), rendered visibly as `[U+XXXX]`
+  - Newly introduced buried normative/safety constraints (`NEW_BURIED_NORMATIVE_CONSTRAINT` / `SECURITY_ALERT`, tracked in additive `summary.buriedNormativeConstraints`):
+    - Uses the exact `NORMATIVE_CLAUSE_RE` and `Math.min(180, Math.max(160, Math.floor(desc.length * 0.4)))` cutoff from `actionbridge-mcp` `server.js` / `mcp-token-budget-guard` `d0520b5`
+    - Flags only newly buried clauses in verbose `>=320`-char tool descriptions (ignores pre-existing buried clauses, front-loaded `<160`-char clauses, and concise `<320`-char tools)
 - **CI-Ready Outputs & Policy Gates:**
   - `--format table | json | markdown`
   - `--fail-on breaking | security | any | none` (exit `1` when triggered, `0` on pass, `2` on input/runtime error)
@@ -234,7 +237,7 @@ node --test
 
 ## Live Playground & 52-Server 2026 Benchmark
 
-Test real Streamable HTTP MCP workflows across **`22` live read-only `/mcp` tools (`actionbridge-mcp v2.2.0`, `44` presets + 1-click Markdown Audit Report + shareable `?tool=&preset=&autorun=1` deep links; `5,883` tok / `95/100 PASS`, `BURIED_NORMATIVE_CONSTRAINT`)**, explore **`30/30` EN/JP free browser tools (`60` localized pages, `135` sitemap routes, `60/60` reciprocal `hreflang`)**, and inspect live compliance findings across **52 remote MCP servers** (`40` OAuth 2.1, `12` public; `0` URL overlap):
+Test real Streamable HTTP MCP workflows across **`22` live read-only `/mcp` tools (`actionbridge-mcp v2.2.0` / rev `actionbridge-mcp-00056-26g`, `311+` tests passing, `44` presets + 1-click Markdown Audit Report + shareable `?tool=&preset=&autorun=1` deep links; `5,883` tok / `95/100 PASS`, `BURIED_NORMATIVE_CONSTRAINT`)**, explore **`30/30` EN/JP free browser tools (`60` localized pages, `135` sitemap routes, `60/60` reciprocal `hreflang`)**, and inspect live compliance findings across **52 remote MCP servers** (`40` OAuth 2.1, `12` public; `0` URL overlap):
 
 - **Empirical Headline Stats (2026-12-22):** **`228/379` applicable checks PASS (`60.2%`)** · **`3/52` (`5.8%`) perfect `7/7`** (`ActionBridge MCP`, `WorkOS`, `Firecrawl`) · **`44/52` (`84.6%`)** missing `Access-Control-Expose-Headers: Mcp-Session-Id` · **`30/52` (`57.7%`)** failing `/mcp/` trailing-slash safety · **`28/52` (`53.8%`)** failing `OPTIONS` CORS preflight · **`10/40` (`25.0%`)** invalid/missing RFC 9728 Protected Resource Metadata · **`10/40` (`25.0%`)** failing `401 WWW-Authenticate` challenge · **`10/17` (`58.8%`)** failing invalid JSON-RPC `-32600` · **`13,206 / 55,767` est. tokens saveable (`23.7%`)** in the 10-public-server token-budget subset (mean guard score `66.2/100`, median `72.0/100`).
 
